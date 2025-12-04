@@ -64,6 +64,124 @@ from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.speech_dataset_utils import get_speech_dataset_dataloader
 from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
 
+
+class _CustomDataset(torch.utils.data.Dataset):
+    """Custom dataset class for handling tokenized calibration data."""
+
+    def __init__(self, encodings):
+        self.encodings = encodings
+
+    def __getitem__(self, idx):
+        item = {
+            key: val[idx] if torch.is_tensor(val[idx]) else torch.tensor(val[idx])
+            for key, val in self.encodings.items()
+        }
+        return item
+
+    def __len__(self):
+        return len(next(iter(self.encodings.values())))
+
+
+def load_custom_calibration_dataset(
+    dataset_path: str,
+    tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast,
+    batch_size: int,
+    num_samples: int,
+    max_sample_length: int = 512,
+    device: str = "cuda",
+    include_labels: bool = False,
+):
+    """Load calibration data from local file (pickle or parquet).
+
+    Args:
+        dataset_path: Path to the local dataset file (.pkl, .pickle, or .parquet).
+        tokenizer: Hugging Face tokenizer instance.
+        batch_size: Batch size for the dataloader.
+        num_samples: Number of samples to load from the dataset.
+        max_sample_length: Maximum sequence length for tokenization.
+        device: Target device for the data.
+        include_labels: Whether to include labels in the dataloader.
+
+    Returns:
+        DataLoader instance with the calibration data.
+    """
+    import os
+
+    import pandas as pd
+    from torch.utils.data import DataLoader
+
+    if not os.path.exists(dataset_path):
+        raise FileNotFoundError(f"Dataset path not found: {dataset_path}")
+
+    # Load based on file extension
+    if dataset_path.endswith(".pkl") or dataset_path.endswith(".pickle"):
+        calib_dataset = pd.read_pickle(dataset_path)
+        # Try common column names
+        if "input" in calib_dataset.columns:
+            calib_samples = calib_dataset["input"].tolist()
+        elif "text" in calib_dataset.columns:
+            calib_samples = calib_dataset["text"].tolist()
+        else:
+            raise ValueError(
+                f"Unknown column structure in {dataset_path}. Expected 'input' or 'text' column."
+            )
+    elif dataset_path.endswith(".parquet"):
+        calib_dataset = pd.read_parquet(dataset_path)
+        # Try common column names
+        if "input" in calib_dataset.columns:
+            calib_samples = calib_dataset["input"].tolist()
+        elif "text" in calib_dataset.columns:
+            calib_samples = calib_dataset["text"].tolist()
+        else:
+            raise ValueError(
+                f"Unknown column structure in {dataset_path}. Expected 'input' or 'text' column."
+            )
+    else:
+        raise ValueError(
+            f"Unsupported file format: {dataset_path}. Supported formats: .pkl, .pickle, .parquet"
+        )
+
+    # Limit to num_samples
+    calib_samples = calib_samples[:num_samples]
+    print(f"Loaded {len(calib_samples)} samples from {dataset_path}")
+
+    # Tokenize
+    batch_encoded = tokenizer.batch_encode_plus(
+        calib_samples,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=max_sample_length,
+    )
+
+    if device:
+        batch_encoded = batch_encoded.to(device)
+
+    if include_labels:
+        batch_encoded["labels"] = torch.where(
+            batch_encoded["attention_mask"] > 0.5, batch_encoded["input_ids"], -100
+        )
+        tokenized_dataset = _CustomDataset(batch_encoded)
+    else:
+        tokenized_dataset = _CustomDataset({"input_ids": batch_encoded["input_ids"]})
+
+    return DataLoader(tokenized_dataset, batch_size=batch_size, shuffle=False)
+
+
+def is_custom_dataset_path(dataset_name: str) -> bool:
+    """Check if dataset_name is a file/directory path.
+
+    Args:
+        dataset_name: The dataset name or path to check.
+
+    Returns:
+        True if it appears to be a file path, False otherwise.
+    """
+    import os
+
+    return os.path.exists(dataset_name) or "/" in dataset_name or "\\" in dataset_name
+
+
 RAND_SEED = 1234
 
 QUANT_CFG_CHOICES: dict[str, dict[str, Any]] = {
@@ -382,14 +500,26 @@ def main(args):
         assert tokenizer is not None and isinstance(
             tokenizer, (PreTrainedTokenizer, PreTrainedTokenizerFast)
         ), "The PreTrainedTokenizer must be set"
-        calib_dataloader = get_dataset_dataloader(
-            dataset_name=args.dataset,
-            tokenizer=tokenizer,
-            batch_size=args.batch_size,
-            num_samples=args.calib_size,
-            max_sample_length=args.calib_seq,
-            device=device,
-        )
+
+        # Check if using custom dataset path or predefined dataset
+        if is_custom_dataset_path(args.dataset[0]):
+            calib_dataloader = load_custom_calibration_dataset(
+                args.dataset[0],
+                tokenizer,
+                args.batch_size,
+                args.calib_size[0],
+                args.calib_seq,
+                device,
+            )
+        else:
+            calib_dataloader = get_dataset_dataloader(
+                dataset_name=args.dataset,
+                tokenizer=tokenizer,
+                batch_size=args.batch_size,
+                num_samples=args.calib_size,
+                max_sample_length=args.calib_seq,
+                device=device,
+            )
         model = mts.sparsify(
             model,
             args.sparsity_fmt,
@@ -475,14 +605,27 @@ def main(args):
             include_labels = (
                 args.auto_quantize_bits is not None and args.auto_quantize_method == "gradient"
             )
-            calib_dataloader = get_dataset_dataloader(
-                dataset_name=args.dataset,
-                tokenizer=tokenizer,
-                batch_size=args.batch_size,
-                num_samples=args.calib_size,
-                device=device,
-                include_labels=include_labels,
-            )
+
+            # Check if using custom dataset path or predefined dataset
+            if is_custom_dataset_path(args.dataset[0]):
+                calib_dataloader = load_custom_calibration_dataset(
+                    args.dataset[0],
+                    tokenizer,
+                    args.batch_size,
+                    args.calib_size[0],
+                    args.calib_seq,
+                    device,
+                    include_labels=include_labels,
+                )
+            else:
+                calib_dataloader = get_dataset_dataloader(
+                    dataset_name=args.dataset,
+                    tokenizer=tokenizer,
+                    batch_size=args.batch_size,
+                    num_samples=args.calib_size,
+                    device=device,
+                    include_labels=include_labels,
+                )
 
         quant_cfg = build_quant_cfg(
             args.qformat,
